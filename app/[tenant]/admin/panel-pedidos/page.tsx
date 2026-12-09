@@ -1029,7 +1029,8 @@ export default function PanelPedidosPage() {
                         const elapsed = getElapsedMinutes(pedido.created_at);
                         const isLate = elapsed > 60;
                         const isWarning = elapsed > 40 && elapsed <= 60;
-                        const numCorto = pedido.numero_pedido?.split("-").pop() ?? pedido.numero_pedido;
+                        const rawCorto = pedido.numero_pedido?.split("-").pop() ?? pedido.numero_pedido;
+                        const numCorto = rawCorto?.replace(/^#/, "") ?? rawCorto;
                         const tituloCard = pedido.tipo === "salon" && (pedido as any).mesas?.numero
                           ? `Mesa ${(pedido as any).mesas.numero}`
                           : `N°${numCorto}`;
@@ -1131,7 +1132,7 @@ export default function PanelPedidosPage() {
                 <h3 className="text-xl font-bold text-gray-900">
                   {selectedPedido.tipo === "salon" && (selectedPedido as any).mesas?.numero
                     ? `Mesa ${(selectedPedido as any).mesas.numero}`
-                    : `${tipoLabel(selectedPedido.tipo)} N°${selectedPedido.numero_pedido?.split("-").pop() ?? selectedPedido.numero_pedido}`
+                    : `${tipoLabel(selectedPedido.tipo)} N°${(selectedPedido.numero_pedido?.split("-").pop() ?? selectedPedido.numero_pedido)?.replace(/^#/, "")}`
                   }
                 </h3>
                 <span className="bg-green-100 text-green-700 text-[10px] font-black px-2.5 py-1 rounded-md uppercase">POS</span>

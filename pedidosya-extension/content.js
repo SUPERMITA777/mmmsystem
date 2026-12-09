@@ -1,5 +1,5 @@
 // content.js - Inyectado en portal-app.pedidosya.com / partner.pedidosya.com
-console.log("🍕 MMM SYSTEM LINKER: Monitor de PedidosYa v2.12 Iniciado");
+console.log("🍕 MMM SYSTEM LINKER: Monitor de PedidosYa v2.13 Iniciado");
 
 // Inyectar el script interceptor en el DOM de la página
 function injectScript(file) {
@@ -16,8 +16,9 @@ function injectScript(file) {
 
 injectScript('injected.js');
 
-// Evitar procesar el mismo pedido en el mismo estado múltiples veces
-let ultimosEstados = new Map(); // id_py_estado -> true
+// Evitar procesar el mismo pedido en el mismo estado sin datos nuevos
+let ultimosEstados = new Map(); // id_py -> { estadoMmm, numeroReal, clienteDireccion }
+let debugLogShown = new Set(); // id_py -> true
 
 // Mapeo automático de estados de PedidosYa hacia MMM SYSTEM
 function mapearEstadoPedidosYa(rawStatus) {
@@ -300,25 +301,228 @@ function esPedidoValido(obj) {
 }
 
 function procesarDatosDeRed(data, url) {
-    let candidatos = [];
+    const candidatos = [];
+    const seen = new Set();
 
-    if (Array.isArray(data)) {
-        candidatos = data;
-    } else if (data.deliveries && Array.isArray(data.deliveries)) {
-        candidatos = data.deliveries;
-    } else if (data.orders && Array.isArray(data.orders)) {
-        candidatos = data.orders;
-    } else if (data.items && Array.isArray(data.items) && (data.customer || data.status || data.deliveryId || data.orderId)) {
-        candidatos = [data];
-    } else if (data.id && (data.customer || data.status || data.deliveryId || data.orderId)) {
-        candidatos = [data];
+    function recolectar(node, depth) {
+        if (!node || typeof node !== 'object' || depth > 3) return;
+        if (Array.isArray(node)) {
+            node.forEach(item => {
+                if (esPedidoValido(item)) {
+                    const oid = String(item.id || item.orderId || item.deliveryId);
+                    if (!seen.has(oid)) {
+                        seen.add(oid);
+                        candidatos.push(item);
+                    }
+                } else {
+                    recolectar(item, depth + 1);
+                }
+            });
+            return;
+        }
+
+        if (esPedidoValido(node)) {
+            const oid = String(node.id || node.orderId || node.deliveryId);
+            if (!seen.has(oid)) {
+                seen.add(oid);
+                candidatos.push(node);
+            }
+            return;
+        }
+
+        const wrappers = ['deliveries', 'orders', 'results', 'content', 'payload', 'data', 'order', 'delivery'];
+        for (const key of wrappers) {
+            if (node[key]) recolectar(node[key], depth + 1);
+        }
     }
 
+    recolectar(data, 0);
+
     candidatos.forEach(item => {
-        if (esPedidoValido(item)) {
-            normalizarYEnviarOrden(item);
-        }
+        normalizarYEnviarOrden(item);
     });
+}
+
+function esNumeroOrdenValido(val) {
+    if (val === null || val === undefined) return null;
+    const str = String(val).replace(/^#/, '').trim();
+    if (!str || str.length > 20) return null;
+    if (/^oma_/i.test(str)) return null;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str)) return null;
+    return str;
+}
+
+function extraerNumeroReal(orden) {
+    const fuentes = [orden, orden.order, orden.delivery, orden.details, orden.metadata, orden.platform, orden.pickup];
+    const camposPrioritarios = [
+        'shortCode', 'short_code',
+        'orderNumber', 'order_number',
+        'displayNumber', 'display_number',
+        'displayId', 'display_id',
+        'displayCode', 'display_code',
+        'shortNumber', 'shortOrderNumber',
+        'shortId', 'short_id',
+        'orderCode', 'order_code',
+        'ticketNumber', 'ticket_number', 'receiptNumber',
+        'pickupCode', 'pickup_code', 'collectionCode',
+        'pinCode', 'pin',
+        'platformOrderCode', 'platformOrderNumber',
+        'referenceCode', 'referenceId',
+        'externalOrderId', 'externalId',
+        'posId', 'code'
+    ];
+
+    for (const fuente of fuentes) {
+        if (!fuente || typeof fuente !== 'object') continue;
+        for (const campo of camposPrioritarios) {
+            const valido = esNumeroOrdenValido(fuente[campo]);
+            if (valido) return valido;
+        }
+    }
+    return null;
+}
+
+function formatearDireccionObj(addr) {
+    if (!addr) return "";
+    if (typeof addr === 'string') return addr.trim();
+    if (typeof addr !== 'object' || Array.isArray(addr)) return "";
+
+    const directFull = addr.fullAddress || addr.formattedAddress || addr.formatted || addr.completeAddress || addr.displayAddress || addr.addressLine || addr.text || addr.label;
+    const street = addr.street || addr.streetName || addr.road || addr.route || addr.line1 || addr.addressLine1 || addr.address1 || addr.streetAddress || addr.thoroughfare || addr.name || "";
+    const number = addr.streetNumber || addr.number || addr.houseNumber || addr.doorNumber || addr.buildingNumber || addr.exteriorNumber || addr.altura || addr.num || "";
+    const floor = addr.floor || addr.piso || "";
+    const apt = addr.apartment || addr.apt || addr.flat || addr.flatNumber || addr.unit || addr.depto || addr.department || "";
+    const line2 = addr.line2 || addr.addressLine2 || addr.address2 || addr.complement || addr.building || addr.block || addr.entrance || "";
+    const locality = addr.neighborhood || addr.district || addr.suburb || addr.locality || addr.city || "";
+    const instructions = addr.deliveryInstructions || addr.instructions || addr.reference || addr.comments || addr.notes || "";
+
+    let base = "";
+    if (directFull && typeof directFull === 'string' && directFull.trim()) {
+        base = directFull.trim();
+    } else if (street && typeof street === 'string' && street.trim()) {
+        base = street.trim();
+        if (number && !base.toLowerCase().includes(String(number).trim().toLowerCase())) {
+            base = `${base} ${String(number).trim()}`;
+        }
+    }
+
+    if (!base) return "";
+
+    const extras = [];
+    if (floor && !base.toLowerCase().includes(String(floor).trim().toLowerCase())) {
+        extras.push(`Piso ${String(floor).trim()}`);
+    }
+    if (apt && !base.toLowerCase().includes(String(apt).trim().toLowerCase())) {
+        extras.push(`Depto ${String(apt).trim()}`);
+    }
+    if (line2 && typeof line2 === 'string' && line2.trim() && !base.toLowerCase().includes(line2.trim().toLowerCase())) {
+        extras.push(line2.trim());
+    }
+    if (locality && typeof locality === 'string' && locality.trim() && !base.toLowerCase().includes(locality.trim().toLowerCase())) {
+        extras.push(locality.trim());
+    }
+    if (instructions && typeof instructions === 'string' && instructions.trim() && !base.toLowerCase().includes(instructions.trim().toLowerCase())) {
+        extras.push(`(${instructions.trim()})`);
+    }
+
+    return extras.length > 0 ? `${base}, ${extras.join(', ')}` : base;
+}
+
+function extraerDireccion(orden) {
+    const candidatos = [
+        orden.delivery?.address,
+        orden.delivery?.dropoff?.address,
+        orden.delivery?.destination?.address,
+        orden.delivery?.deliveryAddress,
+        orden.dropoff?.address,
+        orden.dropoff?.location,
+        orden.dropoff,
+        orden.destination?.address,
+        orden.destination,
+        orden.deliveryAddress,
+        orden.delivery_address,
+        orden.shippingAddress,
+        orden.shipping?.address,
+        orden.customer?.address,
+        orden.customer?.deliveryAddress,
+        orden.customer?.shippingAddress,
+        Array.isArray(orden.customer?.addresses) ? orden.customer.addresses[0] : null,
+        orden.recipient?.address,
+        orden.order?.delivery?.address,
+        orden.order?.deliveryAddress,
+        orden.order?.customer?.address,
+        orden.order?.dropoff?.address,
+        orden.address,
+        orden.clientAddress,
+        orden.customerAddress
+    ];
+
+    for (const cand of candidatos) {
+        const formatted = formatearDireccionObj(cand);
+        if (formatted) return formatted;
+    }
+
+    // Escaneo recursivo seguro (ignorando direcciones del local/pickup/vendor)
+    const skipKeys = new Set(['pickup', 'vendor', 'restaurant', 'store', 'origin', 'merchant', 'branch', 'shop', 'items', 'products', 'payments']);
+    function buscarRecursivo(node, depth) {
+        if (!node || typeof node !== 'object' || depth > 4) return "";
+        if (Array.isArray(node)) {
+            for (const el of node) {
+                const f = buscarRecursivo(el, depth + 1);
+                if (f) return f;
+            }
+            return "";
+        }
+        const direct = formatearDireccionObj(node);
+        if (direct && (node.street || node.streetName || node.formattedAddress || node.fullAddress || node.addressLine1 || node.line1)) {
+            return direct;
+        }
+        for (const [k, v] of Object.entries(node)) {
+            const kl = k.toLowerCase();
+            if (skipKeys.has(kl)) continue;
+            if ((kl.includes('address') || kl.includes('dropoff') || kl.includes('destination')) && v) {
+                const f = formatearDireccionObj(v);
+                if (f) return f;
+            }
+            if (v && typeof v === 'object') {
+                const f = buscarRecursivo(v, depth + 1);
+                if (f) return f;
+            }
+        }
+        return "";
+    }
+
+    return buscarRecursivo(orden, 0);
+}
+
+function extraerCoordenadas(orden) {
+    const nodos = [
+        orden.delivery?.address,
+        orden.delivery?.dropoff?.address,
+        orden.delivery?.dropoff?.location,
+        orden.dropoff?.address,
+        orden.dropoff?.location,
+        orden.dropoff,
+        orden.destination?.address,
+        orden.destination?.location,
+        orden.destination,
+        orden.deliveryAddress,
+        orden.customer?.address
+    ];
+
+    for (const n of nodos) {
+        if (!n || typeof n !== 'object') continue;
+        const pts = [n, n.coordinates, n.location, n.geo, n.point];
+        for (const p of pts) {
+            if (!p || typeof p !== 'object') continue;
+            const lat = parseFloat(p.lat ?? p.latitude);
+            const lng = parseFloat(p.lng ?? p.lon ?? p.longitude);
+            if (!isNaN(lat) && !isNaN(lng) && lat !== 0 && lng !== 0) {
+                return { lat, lng };
+            }
+        }
+    }
+    return { lat: null, lng: null };
 }
 
 function normalizarYEnviarOrden(orden) {
@@ -331,45 +535,24 @@ function normalizarYEnviarOrden(orden) {
 
         const estadoMmm = mapearEstadoPedidosYa(rawStatus);
 
-        // Si ya procesamos esta orden con este mismo estado mapeado, no volvemos a enviarla
-        const estadoKey = `${idStr}_${estadoMmm}`;
-        if (ultimosEstados.has(estadoKey)) {
-            return;
-        }
-
-        // Buscar el NÚMERO VISIBLE REAL de comanda (ej: #1234, 4521, etc.)
-        let numeroReal = orden.orderNumber || 
-                         orden.order_number || 
-                         orden.displayNumber || 
-                         orden.displayId || 
-                         orden.shortNumber || 
-                         orden.shortOrderNumber || 
-                         orden.ticketNumber || 
-                         orden.posId ||
-                         null;
-
-        // Si no viene campo específico pero 'code' o 'shortId' no es el uuid gigante, usarlo
-        if (!numeroReal && orden.code && String(orden.code).length <= 8) {
-            numeroReal = orden.code;
-        }
-        if (!numeroReal && orden.shortId && String(orden.shortId).length <= 8) {
-            numeroReal = orden.shortId;
-        }
+        // Buscar el NÚMERO VISIBLE REAL de comanda (ej: #5245, 4521, etc.)
+        const numeroReal = extraerNumeroReal(orden);
 
         // Datos del cliente
         let rawClienteNombre = "";
         if (orden.customer) {
             if (orden.customer.name) {
                 rawClienteNombre = orden.customer.name;
-            } else if (orden.customer.fullName) {
-                rawClienteNombre = orden.customer.fullName;
-            } else if (orden.customer.firstName || orden.customer.lastName) {
-                rawClienteNombre = `${orden.customer.firstName || ''} ${orden.customer.lastName || ''}`.trim();
+            } else if (orden.customer.fullName || orden.customer.full_name) {
+                rawClienteNombre = orden.customer.fullName || orden.customer.full_name;
+            } else if (orden.customer.firstName || orden.customer.lastName || orden.customer.first_name || orden.customer.last_name) {
+                rawClienteNombre = `${orden.customer.firstName || orden.customer.first_name || ''} ${orden.customer.lastName || orden.customer.last_name || ''}`.trim();
             }
         }
         if (!rawClienteNombre) {
             rawClienteNombre = orden.customerName || 
                                orden.clientName || 
+                               orden.dropoff?.contactName ||
                                orden.recipient?.name || 
                                orden.delivery?.customer?.name || 
                                orden.delivery?.customerName ||
@@ -386,8 +569,33 @@ function normalizarYEnviarOrden(orden) {
             clienteNombre = "Cliente (peya)";
         }
 
-        const clienteTelefono = orden.customer?.phone || orden.customerPhone || "0000000000";
-        const clienteDireccion = orden.customer?.address?.street || orden.address || "";
+        const clienteTelefono = orden.customer?.phone || orden.customer?.phoneNumber || orden.customer?.mobile || orden.customerPhone || orden.dropoff?.phone || orden.recipient?.phone || "0000000000";
+        const clienteDireccion = extraerDireccion(orden);
+        const coords = extraerCoordenadas(orden);
+
+        if ((!numeroReal || !clienteDireccion) && !debugLogShown.has(idStr)) {
+            debugLogShown.add(idStr);
+            console.log("🔍 [MMM System Linker] Diagnóstico orden PY:", {
+                id: idStr,
+                numeroRealEncontrado: numeroReal,
+                direccionEncontrada: clienteDireccion,
+                keys: Object.keys(orden),
+                customer: orden.customer || null,
+                delivery: orden.delivery || null,
+                dropoff: orden.dropoff || null,
+                destination: orden.destination || null,
+                order: orden.order || null
+            });
+        }
+
+        // Si ya procesamos esta orden con este mismo estado sin descubrir número real ni dirección nueva, omitir
+        const prev = ultimosEstados.get(idStr);
+        if (prev &&
+            prev.estadoMmm === estadoMmm &&
+            (!numeroReal || prev.numeroReal === numeroReal) &&
+            (!clienteDireccion || prev.clienteDireccion === clienteDireccion)) {
+            return;
+        }
 
         // Totales
         const total = parseFloat(orden.total || orden.totalAmount || orden.pricing?.total || orden.payment?.total || 0);
@@ -490,6 +698,8 @@ function normalizarYEnviarOrden(orden) {
             cliente: clienteNombre,
             telefono: clienteTelefono,
             direccion: clienteDireccion,
+            lat: coords.lat,
+            lng: coords.lng,
             total,
             metodo_pago: metodoPago,
             notas,
@@ -507,7 +717,7 @@ function normalizarYEnviarOrden(orden) {
                 }
                 if (res && res.success) {
                     console.log(`✅ [MMM System Linker] Pedido #${res.numeroPedido || idStr} actualizado a '${estadoMmm}' en el panel.`);
-                    ultimosEstados.set(estadoKey, true);
+                    ultimosEstados.set(idStr, { estadoMmm, numeroReal, clienteDireccion });
                 } else {
                     console.error(`❌ [MMM System Linker] Error actualizando pedido #${idStr}:`, res?.error);
                 }

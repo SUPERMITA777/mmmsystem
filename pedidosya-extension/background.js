@@ -231,12 +231,39 @@ async function reactivarAccionesConError(sucursalId, supabaseUrl, supabaseKey) {
     } catch(e) {}
 }
 
+async function geocodificarSiHaceFalta(direccion, latActual, lngActual, apiUrl) {
+    if (latActual && lngActual) {
+        return { lat: latActual, lng: lngActual };
+    }
+    if (!direccion || typeof direccion !== 'string' || direccion.trim().length < 5) {
+        return { lat: null, lng: null };
+    }
+    try {
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 3500);
+        const res = await fetch(`${apiUrl}/api/geocode?q=${encodeURIComponent(direccion.trim())}`, {
+            signal: controller.signal
+        });
+        clearTimeout(tid);
+        if (res.ok) {
+            const arr = await res.json().catch(() => []);
+            if (Array.isArray(arr) && arr.length > 0 && arr[0].lat && arr[0].lon) {
+                const lat = parseFloat(arr[0].lat);
+                const lng = parseFloat(arr[0].lon);
+                if (!isNaN(lat) && !isNaN(lng)) return { lat, lng };
+            }
+        }
+    } catch (e) {}
+    return { lat: null, lng: null };
+}
+
 async function enviarASupabase(pedidoPY) {
-    const stored = await chrome.storage.sync.get(['supabaseUrl', 'supabaseKey', 'sucursalId']);
+    const stored = await chrome.storage.sync.get(['supabaseUrl', 'supabaseKey', 'sucursalId', 'apiUrl']);
 
     const supabaseUrl = stored.supabaseUrl || DEFAULT_CONFIG.supabaseUrl;
     const supabaseKey = stored.supabaseKey || DEFAULT_CONFIG.supabaseKey;
     const sucursalId = stored.sucursalId || DEFAULT_CONFIG.sucursalId;
+    const apiUrl = stored.apiUrl || DEFAULT_CONFIG.apiUrl;
 
     if (!supabaseUrl || !supabaseKey || !sucursalId) {
         throw new Error("Credenciales de Supabase no configuradas en el popup de la extensión.");
@@ -249,10 +276,13 @@ async function enviarASupabase(pedidoPY) {
         "Prefer": "return=representation"
     };
 
-    // 1. Verificar si el pedido ya existe por su nota o id de PedidosYa
     const idPyStr = String(pedidoPY.id_py);
+    const cleanReal = pedidoPY.numero_real ? String(pedidoPY.numero_real).replace(/^#/, '').trim() : "";
+    const direccionLimpia = (pedidoPY.direccion || "").trim();
+
+    // 1. Verificar si el pedido ya existe por su nota o id de PedidosYa
     const cleanId = idPyStr.replace(/^oma_/i, '');
-    const resCheck = await fetch(`${supabaseUrl}/rest/v1/pedidos?sucursal_id=eq.${sucursalId}&notas=like.*${encodeURIComponent(cleanId)}*&select=id,numero_pedido,estado`, {
+    const resCheck = await fetch(`${supabaseUrl}/rest/v1/pedidos?sucursal_id=eq.${sucursalId}&notas=like.*${encodeURIComponent(cleanId)}*&select=id,numero_pedido,estado,cliente_direccion,cliente_lat,cliente_lng,cliente_id`, {
         method: "GET",
         headers
     });
@@ -262,19 +292,57 @@ async function enviarASupabase(pedidoPY) {
         if (exist && exist.length > 0) {
             const pedidoExistente = exist[0];
             const nuevoEstado = pedidoPY.estado_mmm;
+            const patchBody = {};
+            let updatedNumero = pedidoExistente.numero_pedido;
 
             // Si cambió el estado en PedidosYa respecto al que tiene en MMM SYSTEM, actualizarlo inmediatamente
             if (nuevoEstado && pedidoExistente.estado !== nuevoEstado) {
-                console.log(`[MMM PY] 🔄 Actualizando estado de comanda #${pedidoExistente.numero_pedido} (${idPyStr}): ${pedidoExistente.estado} ➔ ${nuevoEstado}`);
+                patchBody.estado = nuevoEstado;
+            }
+
+            // Si tenemos número real (#5245) y el guardado era el código hash fallback (PY-BB5F7), actualizarlo
+            if (cleanReal && /^PY-[0-9A-F]{5,}$/i.test(pedidoExistente.numero_pedido || '')) {
+                updatedNumero = `PY-${cleanReal}`;
+                patchBody.numero_pedido = updatedNumero;
+            }
+
+            // Si la dirección estaba vacía y ahora la obtuvimos, completarla
+            if ((!pedidoExistente.cliente_direccion || !pedidoExistente.cliente_direccion.trim()) && direccionLimpia) {
+                patchBody.cliente_direccion = direccionLimpia;
+                if (!pedidoExistente.cliente_lat || !pedidoExistente.cliente_lng) {
+                    const coords = await geocodificarSiHaceFalta(direccionLimpia, pedidoPY.lat, pedidoPY.lng, apiUrl);
+                    if (coords.lat && coords.lng) {
+                        patchBody.cliente_lat = coords.lat;
+                        patchBody.cliente_lng = coords.lng;
+                    }
+                }
+            } else if ((!pedidoExistente.cliente_lat || !pedidoExistente.cliente_lng) && pedidoPY.lat && pedidoPY.lng) {
+                patchBody.cliente_lat = pedidoPY.lat;
+                patchBody.cliente_lng = pedidoPY.lng;
+            }
+
+            if (Object.keys(patchBody).length > 0) {
+                patchBody.updated_at = new Date().toISOString();
+                console.log(`[MMM PY] 🔄 Actualizando comanda #${pedidoExistente.numero_pedido} (${idPyStr}):`, patchBody);
                 await fetch(`${supabaseUrl}/rest/v1/pedidos?id=eq.${pedidoExistente.id}`, {
                     method: "PATCH",
                     headers,
-                    body: JSON.stringify({
-                        estado: nuevoEstado,
-                        updated_at: new Date().toISOString()
-                    })
+                    body: JSON.stringify(patchBody)
                 });
-                return { data: pedidoExistente.id, numeroPedido: pedidoExistente.numero_pedido, statusUpdated: true };
+
+                // También completar dirección del cliente si faltaba
+                if (patchBody.cliente_direccion && pedidoExistente.cliente_id) {
+                    await fetch(`${supabaseUrl}/rest/v1/clientes?id=eq.${pedidoExistente.cliente_id}&or=(direccion.is.null,direccion.eq.)`, {
+                        method: "PATCH",
+                        headers,
+                        body: JSON.stringify({
+                            direccion: patchBody.cliente_direccion,
+                            updated_at: new Date().toISOString()
+                        })
+                    }).catch(() => {});
+                }
+
+                return { data: pedidoExistente.id, numeroPedido: updatedNumero, statusUpdated: Boolean(patchBody.estado) };
             }
 
             console.log(`[MMM PY] El pedido ${idPyStr} (${pedidoExistente.numero_pedido}) ya existe con estado '${pedidoExistente.estado}'.`);
@@ -283,14 +351,14 @@ async function enviarASupabase(pedidoPY) {
     }
 
     // 2. Armar el número de comanda REAL
-    // Si viene el número real de comanda de PeYa (ej: "1234"), lo mostramos directamente como PY-#1234
+    // Si viene el número real de comanda de PeYa (ej: "5245"), lo guardamos como PY-5245 (se muestra N°5245)
     // Si no, usamos los últimos dígitos del ID
     let numeroPedido = "";
-    if (pedidoPY.numero_real) {
-        numeroPedido = `PY-#${pedidoPY.numero_real}`;
+    if (cleanReal) {
+        numeroPedido = `PY-${cleanReal}`;
     } else {
-        const cleanId = idPyStr.replace(/[^a-zA-Z0-9]/g, '');
-        const shortPy = cleanId.length > 5 ? cleanId.slice(-5).toUpperCase() : cleanId.toUpperCase();
+        const cleanHex = idPyStr.replace(/[^a-zA-Z0-9]/g, '');
+        const shortPy = cleanHex.length > 5 ? cleanHex.slice(-5).toUpperCase() : cleanHex.toUpperCase();
         numeroPedido = `PY-${shortPy}`;
     }
 
@@ -359,13 +427,17 @@ async function enviarASupabase(pedidoPY) {
         console.warn("[MMM PY] Aviso gestionando cliente en base de datos:", e);
     }
 
+    const coordsFinal = await geocodificarSiHaceFalta(direccionLimpia, pedidoPY.lat, pedidoPY.lng, apiUrl);
+
     const pedidoBody = {
         sucursal_id: sucursalId,
         numero_pedido: numeroPedido,
         cliente_id: clienteId,
         cliente_nombre: clienteNombreFinal,
         cliente_telefono: pedidoPY.telefono || "0000000000",
-        cliente_direccion: pedidoPY.direccion || "",
+        cliente_direccion: direccionLimpia,
+        cliente_lat: coordsFinal.lat,
+        cliente_lng: coordsFinal.lng,
         tipo: pedidoPY.tipo || 'delivery',
         estado: pedidoPY.estado_mmm || 'preparando',
         origen: 'pedidosya',

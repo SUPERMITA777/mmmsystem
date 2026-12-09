@@ -1,7 +1,7 @@
 // injected.js - Corre en el contexto real de la ventana de PedidosYa Portal
 // Intercepta órdenes, catálogo y ejecuta sincronización bidireccional (precios y disponibilidad)
 (function() {
-    console.log("🚀 [MMM System Linker] Interceptor de red inyectado en PedidosYa Portal v2.12");
+    console.log("🚀 [MMM System Linker] Interceptor de red inyectado en PedidosYa Portal v2.13");
 
     window.__MMM_PY_TOKEN = null;
     window.__MMM_PY_CATALOG_BASE_URL = null;
@@ -196,24 +196,29 @@
             u.includes("products") || 
             u.includes("categories") || 
             u.includes("translations") || 
-            u.includes("restaurants") || 
             u.includes("dine-in") || 
             u.includes("schedules") || 
             u.includes("reviews") || 
             u.includes("assets") || 
             u.includes("auth") ||
             u.includes("feedback") ||
-            u.includes("locize")) {
+            u.includes("locize") ||
+            u.endsWith("/en.json") ||
+            u.endsWith("/es.json")) {
             return false;
         }
 
         return u.includes("deliveries-web") || 
                u.includes("/deliveries") || 
+               u.includes("/delivery/") ||
                u.includes("/orders") || 
+               u.includes("/order/") ||
+               u.includes("order-detail") ||
                u.includes("live-orders") ||
                u.includes("order-manager") ||
                u.includes("printing") ||
-               u.includes("escpos");
+               u.includes("escpos") ||
+               (u.includes("graphql") && (u.includes("restaurant-partners") || u.includes("pedidosya") || u.includes("vendor-api")));
     }
 
     function esUrlCatalogo(url) {
